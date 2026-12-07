@@ -17,10 +17,6 @@ static CONFIG_INT("mautoiso.ec", mautoiso_ec, 0); /* 1/10 EV */
 static CONFIG_INT("mautoiso.delay", mautoiso_delay, 5); /* deciseconds */
 
 static volatile int mautoiso_running;
-static volatile int mautoiso_reference_bv = INT_MIN;
-static volatile int mautoiso_reference_iso_raw;
-static volatile int last_bv = INT_MIN;
-static volatile int last_ec = INT_MIN;
 static volatile int last_update_ms;
 
 static int mautoiso_coerce(int value, int low, int high)
@@ -30,61 +26,38 @@ static int mautoiso_coerce(int value, int low, int high)
 
 static int mautoiso_round_iso_raw(int iso_raw)
 {
+    iso_raw = mautoiso_coerce(iso_raw, mautoiso_iso_min, mautoiso_iso_max);
     int index = raw2index_iso(iso_raw);
     iso_raw = codes_iso[index];
     return mautoiso_coerce(iso_raw, mautoiso_iso_min, mautoiso_iso_max);
 }
 
-static int mautoiso_target_iso(int bv, int reference_bv, int reference_iso_raw)
+static int mautoiso_target_iso(int tv, int av, int bv)
 {
-    int corrected_delta_bv = bv - reference_bv - mautoiso_ec;
-    int iso_delta_raw = (corrected_delta_bv * 8 +
-                         (corrected_delta_bv >= 0 ? 5 : -5)) / 10;
-    int target_raw = reference_iso_raw - iso_delta_raw;
-
-    target_raw = mautoiso_coerce(target_raw, mautoiso_iso_min, mautoiso_iso_max);
-    return mautoiso_round_iso_raw(target_raw);
-}
-
-static void mautoiso_reset_reference(void)
-{
-    mautoiso_reference_bv = INT_MIN;
-    last_bv = INT_MIN;
-    last_ec = INT_MIN;
+    /* get_bv() = TV + AV - SV + meter EC; solve for the target SV. */
+    int target_sv = tv + av - bv + mautoiso_ec;
+    return mautoiso_round_iso_raw(APEX10_SV2RAW(target_sv));
 }
 
 static void mautoiso_apply(void)
 {
     if (!mautoiso_enabled || shooting_mode != SHOOTMODE_M)
-    {
-        mautoiso_reset_reference();
         return;
-    }
 
     if (lv && !mautoiso_lv)
         return;
 
-    if (mautoiso_running)
+    if (mautoiso_running || !lens_info.raw_shutter)
         return;
 
     mautoiso_running = 1;
 
     int bv = get_bv();
     int now = get_seconds_clock() * 10;
+    int tv = APEX10_RAW2TV(lens_info.raw_shutter);
+    int av = APEX10_RAW2AV(lens_info.raw_aperture);
 
     if (bv < -200 || bv > 200)
-    {
-        mautoiso_running = 0;
-        return;
-    }
-
-    if (mautoiso_reference_bv == INT_MIN)
-    {
-        mautoiso_reference_bv = bv;
-        mautoiso_reference_iso_raw = lens_info.iso_equiv_raw;
-    }
-
-    if (bv == last_bv && mautoiso_ec == last_ec)
     {
         mautoiso_running = 0;
         return;
@@ -96,24 +69,18 @@ static void mautoiso_apply(void)
         return;
     }
 
-    int target_raw = mautoiso_target_iso(
-        bv, mautoiso_reference_bv, mautoiso_reference_iso_raw);
+    int target_raw = mautoiso_target_iso(tv, av, bv);
     if (target_raw != lens_info.iso_equiv_raw)
         lens_set_rawiso(target_raw);
 
-    last_bv = bv;
-    last_ec = mautoiso_ec;
     last_update_ms = now;
     mautoiso_running = 0;
 }
 
 static unsigned int mautoiso_shoot_task(unsigned int ctx)
 {
-    if (!mautoiso_enabled || shooting_mode != SHOOTMODE_M)
-        mautoiso_reset_reference();
-    else if (lv && !mautoiso_lv)
-        return 0;
-    else if (!mautoiso_running)
+    if (mautoiso_enabled && shooting_mode == SHOOTMODE_M &&
+        (!lv || mautoiso_lv) && !mautoiso_running)
         task_create("mautoiso_apply", 0x1c, 0x1000, mautoiso_apply, NULL);
 
     return 0;
@@ -215,7 +182,6 @@ static unsigned int mautoiso_init(void)
 static unsigned int mautoiso_deinit(void)
 {
     mautoiso_running = 0;
-    mautoiso_reset_reference();
     return 0;
 }
 
