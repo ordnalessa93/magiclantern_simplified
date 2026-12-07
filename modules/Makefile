@@ -43,6 +43,7 @@ ML_MODULES = \
     silent \
     dot_tune \
     autoexpo \
+    mautoiso \
     arkanoid \
     deflick \
     img_name \
