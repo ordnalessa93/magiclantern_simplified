@@ -61,10 +61,6 @@ static void mautoiso_apply(void)
         return;
     }
 
-    if (!lv && mautoiso_lv == 0)
-        /* LiveView setting is intentionally independent; CBR handles mode. */
-        ;
-
     if (lv && !mautoiso_lv)
         return;
 
@@ -111,19 +107,15 @@ static void mautoiso_apply(void)
     mautoiso_running = 0;
 }
 
-static unsigned int mautoiso_shoot_task(void)
+static unsigned int mautoiso_shoot_task(unsigned int ctx)
 {
     if (!mautoiso_enabled || shooting_mode != SHOOTMODE_M)
         mautoiso_reset_reference();
+    else if (lv && !mautoiso_lv)
+        return 0;
     else if (!mautoiso_running)
         task_create("mautoiso_apply", 0x1c, 0x1000, mautoiso_apply, NULL);
 
-    return 0;
-}
-
-static unsigned int mautoiso_meter_task(void)
-{
-    mautoiso_apply();
     return 0;
 }
 
@@ -234,7 +226,6 @@ MODULE_INFO_END()
 
 MODULE_CBRS_START()
     MODULE_CBR(CBR_SHOOT_TASK, mautoiso_shoot_task, 0)
-    MODULE_CBR(CBR_LIVEVIEW_CANON_METER, mautoiso_meter_task, 0)
 MODULE_CBRS_END()
 
 MODULE_CONFIGS_START()
