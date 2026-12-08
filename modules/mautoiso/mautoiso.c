@@ -9,10 +9,12 @@
 #error "mautoiso is only supported on Canon EOS 5D Mark II"
 #endif
 
+#define MAUTOISO_ISO_L 64 /* ISO 50 is not in codes_iso[]. */
+
 static CONFIG_INT("mautoiso.enabled", mautoiso_enabled, 0);
 static CONFIG_INT("mautoiso.lv", mautoiso_lv, 1);
-static CONFIG_INT("mautoiso.iso_min", mautoiso_iso_min, 72); /* ISO 100 */
-static CONFIG_INT("mautoiso.iso_max", mautoiso_iso_max, 112); /* ISO 3200 */
+static CONFIG_INT("mautoiso.iso_min", mautoiso_iso_min, MAUTOISO_ISO_L);
+static CONFIG_INT("mautoiso.iso_max", mautoiso_iso_max, ISO_25600);
 static CONFIG_INT("mautoiso.ec", mautoiso_ec, 0); /* 1/10 EV */
 static CONFIG_INT("mautoiso.delay", mautoiso_delay, 5); /* deciseconds */
 
@@ -24,19 +26,37 @@ static int mautoiso_coerce(int value, int low, int high)
     return value < low ? low : (value > high ? high : value);
 }
 
-static int mautoiso_round_iso_raw(int iso_raw)
+static int mautoiso_round_iso_raw(int iso_raw, int round_up)
 {
-    iso_raw = mautoiso_coerce(iso_raw, mautoiso_iso_min, mautoiso_iso_max);
+    iso_raw = mautoiso_coerce(iso_raw, MAUTOISO_ISO_L, ISO_25600);
+    if (iso_raw <= MAUTOISO_ISO_L)
+        return MAUTOISO_ISO_L;
+
     int index = raw2index_iso(iso_raw);
-    iso_raw = codes_iso[index];
-    return mautoiso_coerce(iso_raw, mautoiso_iso_min, mautoiso_iso_max);
+    if (!round_up && codes_iso[index] > iso_raw)
+        return index > 1 ? codes_iso[index - 1] : MAUTOISO_ISO_L;
+    return codes_iso[index];
+}
+
+static void mautoiso_set_raw_iso(int iso_raw)
+{
+    if (iso_raw == MAUTOISO_ISO_L || iso_raw == ISO_25600)
+    {
+        /* lens_set_rawiso clamps the expanded ISO endpoints to 100..12800. */
+        lens_wait_readytotakepic(64);
+        prop_request_change_wait(PROP_ISO, &iso_raw, sizeof(iso_raw), 100);
+    }
+    else
+        lens_set_rawiso(iso_raw);
 }
 
 static int mautoiso_target_iso(int tv, int av, int bv)
 {
     /* get_bv() = TV + AV - SV + meter EC; solve for the target SV. */
     int target_sv = tv + av - bv + mautoiso_ec;
-    return mautoiso_round_iso_raw(APEX10_SV2RAW(target_sv));
+    int target_raw = APEX10_SV2RAW(target_sv);
+    target_raw = mautoiso_coerce(target_raw, mautoiso_iso_min, mautoiso_iso_max);
+    return mautoiso_round_iso_raw(target_raw, 1);
 }
 
 static void mautoiso_apply(void)
@@ -71,7 +91,7 @@ static void mautoiso_apply(void)
 
     int target_raw = mautoiso_target_iso(tv, av, bv);
     if (target_raw != lens_info.iso_equiv_raw)
-        lens_set_rawiso(target_raw);
+        mautoiso_set_raw_iso(target_raw);
 
     last_update_ms = now;
     mautoiso_running = 0;
@@ -94,7 +114,8 @@ static MENU_UPDATE_FUNC(mautoiso_iso_min_upd)
 static MENU_SELECT_FUNC(mautoiso_iso_min_set)
 {
     mautoiso_iso_min += delta * 3;
-    mautoiso_iso_min = mautoiso_coerce(mautoiso_iso_min, ISO_100, mautoiso_iso_max);
+    mautoiso_iso_min = mautoiso_coerce(mautoiso_iso_min, MAUTOISO_ISO_L, mautoiso_iso_max);
+    mautoiso_iso_min = mautoiso_round_iso_raw(mautoiso_iso_min, delta > 0);
 }
 
 static MENU_UPDATE_FUNC(mautoiso_iso_max_upd)
@@ -105,7 +126,8 @@ static MENU_UPDATE_FUNC(mautoiso_iso_max_upd)
 static MENU_SELECT_FUNC(mautoiso_iso_max_set)
 {
     mautoiso_iso_max += delta * 3;
-    mautoiso_iso_max = mautoiso_coerce(mautoiso_iso_max, mautoiso_iso_min, ISO_12800);
+    mautoiso_iso_max = mautoiso_coerce(mautoiso_iso_max, mautoiso_iso_min, ISO_25600);
+    mautoiso_iso_max = mautoiso_round_iso_raw(mautoiso_iso_max, delta > 0);
 }
 
 static MENU_UPDATE_FUNC(mautoiso_ec_upd)
