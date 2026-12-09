@@ -9,16 +9,16 @@
 #error "mautoiso is only supported on Canon EOS 5D Mark II"
 #endif
 
+#define MAUTOISO_ISO_L 64 /* ISO 50 is not in codes_iso[]. */
+
 static CONFIG_INT("mautoiso.enabled", mautoiso_enabled, 0);
 static CONFIG_INT("mautoiso.lv", mautoiso_lv, 1);
-static CONFIG_INT("mautoiso.iso_min", mautoiso_iso_min, 72); /* ISO 100 */
-static CONFIG_INT("mautoiso.iso_max", mautoiso_iso_max, 112); /* ISO 3200 */
+static CONFIG_INT("mautoiso.iso_min", mautoiso_iso_min, MAUTOISO_ISO_L);
+static CONFIG_INT("mautoiso.iso_max", mautoiso_iso_max, ISO_25600);
 static CONFIG_INT("mautoiso.ec", mautoiso_ec, 0); /* 1/10 EV */
 static CONFIG_INT("mautoiso.delay", mautoiso_delay, 5); /* deciseconds */
 
 static volatile int mautoiso_running;
-static volatile int last_bv = INT_MIN;
-static volatile int last_iso_raw;
 static volatile int last_update_ms;
 
 static int mautoiso_coerce(int value, int low, int high)
@@ -26,26 +26,37 @@ static int mautoiso_coerce(int value, int low, int high)
     return value < low ? low : (value > high ? high : value);
 }
 
-static int mautoiso_round_iso_raw(int iso_raw)
+static int mautoiso_round_iso_raw(int iso_raw, int round_up)
 {
+    iso_raw = mautoiso_coerce(iso_raw, MAUTOISO_ISO_L, ISO_25600);
+    if (iso_raw <= MAUTOISO_ISO_L)
+        return MAUTOISO_ISO_L;
+
     int index = raw2index_iso(iso_raw);
-    iso_raw = codes_iso[index];
-    return mautoiso_coerce(iso_raw, mautoiso_iso_min, mautoiso_iso_max);
+    if (!round_up && codes_iso[index] > iso_raw)
+        return index > 1 ? codes_iso[index - 1] : MAUTOISO_ISO_L;
+    return codes_iso[index];
 }
 
-static int mautoiso_target_iso(int bv)
+static void mautoiso_set_raw_iso(int iso_raw)
 {
-    int target_raw = lens_info.iso_equiv_raw;
+    if (iso_raw == MAUTOISO_ISO_L || iso_raw == ISO_25600)
+    {
+        /* lens_set_rawiso clamps the expanded ISO endpoints to 100..12800. */
+        lens_wait_readytotakepic(64);
+        prop_request_change_wait(PROP_ISO, &iso_raw, sizeof(iso_raw), 100);
+    }
+    else
+        lens_set_rawiso(iso_raw);
+}
 
-    /* Canon APEX values use 1/8 EV; get_bv() uses 1/10 EV. */
-    int ec = mautoiso_ec * 8;
-    int corrected_bv = bv - ec / 10;
-
-    /* Start near the lens/Canon-equivalent ISO and move by exposure units. */
-    target_raw = lens_info.iso_equiv_raw + (corrected_bv - 80) / 8;
-
+static int mautoiso_target_iso(int tv, int av, int bv)
+{
+    /* get_bv() = TV + AV - SV + meter EC; solve for the target SV. */
+    int target_sv = tv + av - bv + mautoiso_ec;
+    int target_raw = APEX10_SV2RAW(target_sv);
     target_raw = mautoiso_coerce(target_raw, mautoiso_iso_min, mautoiso_iso_max);
-    return mautoiso_round_iso_raw(target_raw);
+    return mautoiso_round_iso_raw(target_raw, 1);
 }
 
 static void mautoiso_apply(void)
@@ -53,28 +64,20 @@ static void mautoiso_apply(void)
     if (!mautoiso_enabled || shooting_mode != SHOOTMODE_M)
         return;
 
-    if (!lv && mautoiso_lv == 0)
-        /* LiveView setting is intentionally independent; CBR handles mode. */
-        ;
-
     if (lv && !mautoiso_lv)
         return;
 
-    if (mautoiso_running)
+    if (mautoiso_running || !lens_info.raw_shutter)
         return;
 
     mautoiso_running = 1;
 
     int bv = get_bv();
     int now = get_seconds_clock() * 10;
+    int tv = APEX10_RAW2TV(lens_info.raw_shutter);
+    int av = APEX10_RAW2AV(lens_info.raw_aperture);
 
     if (bv < -200 || bv > 200)
-    {
-        mautoiso_running = 0;
-        return;
-    }
-
-    if (bv == last_bv)
     {
         mautoiso_running = 0;
         return;
@@ -86,27 +89,20 @@ static void mautoiso_apply(void)
         return;
     }
 
-    int target_raw = mautoiso_target_iso(bv);
+    int target_raw = mautoiso_target_iso(tv, av, bv);
     if (target_raw != lens_info.iso_equiv_raw)
-        lens_set_rawiso(target_raw);
+        mautoiso_set_raw_iso(target_raw);
 
-    last_bv = bv;
-    last_iso_raw = target_raw;
     last_update_ms = now;
     mautoiso_running = 0;
 }
 
-static unsigned int mautoiso_shoot_task(void)
+static unsigned int mautoiso_shoot_task(unsigned int ctx)
 {
-    if (mautoiso_enabled && shooting_mode == SHOOTMODE_M && !mautoiso_running)
+    if (mautoiso_enabled && shooting_mode == SHOOTMODE_M &&
+        (!lv || mautoiso_lv) && !mautoiso_running)
         task_create("mautoiso_apply", 0x1c, 0x1000, mautoiso_apply, NULL);
 
-    return 0;
-}
-
-static unsigned int mautoiso_meter_task(void)
-{
-    mautoiso_apply();
     return 0;
 }
 
@@ -118,7 +114,8 @@ static MENU_UPDATE_FUNC(mautoiso_iso_min_upd)
 static MENU_SELECT_FUNC(mautoiso_iso_min_set)
 {
     mautoiso_iso_min += delta * 3;
-    mautoiso_iso_min = mautoiso_coerce(mautoiso_iso_min, ISO_100, mautoiso_iso_max);
+    mautoiso_iso_min = mautoiso_coerce(mautoiso_iso_min, MAUTOISO_ISO_L, mautoiso_iso_max);
+    mautoiso_iso_min = mautoiso_round_iso_raw(mautoiso_iso_min, delta > 0);
 }
 
 static MENU_UPDATE_FUNC(mautoiso_iso_max_upd)
@@ -129,7 +126,8 @@ static MENU_UPDATE_FUNC(mautoiso_iso_max_upd)
 static MENU_SELECT_FUNC(mautoiso_iso_max_set)
 {
     mautoiso_iso_max += delta * 3;
-    mautoiso_iso_max = mautoiso_coerce(mautoiso_iso_max, mautoiso_iso_min, ISO_12800);
+    mautoiso_iso_max = mautoiso_coerce(mautoiso_iso_max, mautoiso_iso_min, ISO_25600);
+    mautoiso_iso_max = mautoiso_round_iso_raw(mautoiso_iso_max, delta > 0);
 }
 
 static MENU_UPDATE_FUNC(mautoiso_ec_upd)
@@ -206,7 +204,6 @@ static unsigned int mautoiso_init(void)
 static unsigned int mautoiso_deinit(void)
 {
     mautoiso_running = 0;
-    last_bv = INT_MIN;
     return 0;
 }
 
@@ -217,7 +214,6 @@ MODULE_INFO_END()
 
 MODULE_CBRS_START()
     MODULE_CBR(CBR_SHOOT_TASK, mautoiso_shoot_task, 0)
-    MODULE_CBR(CBR_LIVEVIEW_CANON_METER, mautoiso_meter_task, 0)
 MODULE_CBRS_END()
 
 MODULE_CONFIGS_START()
